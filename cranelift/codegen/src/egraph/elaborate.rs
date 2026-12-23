@@ -74,8 +74,6 @@ pub(crate) struct Elaborator<'a> {
     /// This lets us find `active_loop_depth` directly from the block's loops,
     /// skipping stack entries for loops that have already exited.
     loop_stack_index: SecondaryMap<Loop, u32>,
-    /// The current block into which we are elaborating.
-    cur_block: Block,
     /// Values that opt rules have indicated should be rematerialized
     /// in every block they are used (e.g., immediates or other
     /// "cheap-to-compute" ops).
@@ -198,7 +196,6 @@ impl<'a> Elaborator<'a> {
             loop_stack: smallvec![],
             active_loop_depth: 0,
             loop_stack_index: SecondaryMap::with_default(NOT_ON_LOOP_STACK),
-            cur_block: Block::reserved_value(),
             remat_values,
             elab_stack: vec![],
             elab_result_stack: vec![],
@@ -265,8 +262,6 @@ impl<'a> Elaborator<'a> {
             "block {}: loop stack is {:?}, active depth {}",
             block, self.loop_stack, self.active_loop_depth
         );
-
-        self.cur_block = block;
     }
 
     /// Find the active loop depth for a new block.
@@ -528,6 +523,46 @@ impl<'a> Elaborator<'a> {
         }
     }
 
+    /// Find the outermost loop containing the current block whose hoist block
+    /// all of the given (non-empty) `args` are already available at.
+    ///
+    /// `active_loops` is the prefix of the loop stack that ends with the
+    /// innermost loop containing the current block. Returns the found loop's
+    /// index in it, or its length if `args` are not all available outside of
+    /// any loop that contains the current block.
+    fn find_loop_hoist_level(
+        domtree: &DominatorTree,
+        loop_analysis: &LoopAnalysis,
+        active_loops: &[LoopStackEntry],
+        loop_stack_index: &SecondaryMap<Loop, u32>,
+        args: &[ElaboratedValue],
+    ) -> usize {
+        // Walk outwards from the innermost loop, following the loop tree rather
+        // than the loop stack, because the latter can also contain any number
+        // of loops that we have already exited.
+        //
+        // The hoist block of each loop on the stack dominates the hoist blocks
+        // of all the loops above it, so once some argument isn't available at a
+        // loop's hoist block, it isn't available at any outer loop's either.
+        let mut level = active_loops.len();
+        let mut next_loop = active_loops.last().map(|entry| entry.lp);
+        while let Some(lp) = next_loop {
+            let index = loop_stack_index[lp];
+            if index != NOT_ON_LOOP_STACK {
+                let hoist_block = active_loops[index as usize].hoist_block;
+                if !args
+                    .iter()
+                    .all(|arg| domtree.block_dominates(arg.in_block, hoist_block))
+                {
+                    break;
+                }
+                level = index as usize;
+            }
+            next_loop = loop_analysis.loop_parent(lp);
+        }
+        level
+    }
+
     fn process_elab_stack(&mut self) {
         while let Some(entry) = self.elab_stack.pop() {
             match entry {
@@ -640,30 +675,17 @@ impl<'a> Elaborator<'a> {
                     // function. This is modeled with the `.saturating_sub(1)`
                     // as the default if there's otherwise no maximum.
                     let active_loop_depth = self.active_loop_depth;
-                    let loop_hoist_level = arg_values
-                        .iter()
-                        .map(|&value| {
-                            // Find the outermost loop level whose
-                            // hoist-block this value is already
-                            // available at. This is the loop-nest
-                            // level whose hoist-block we hoist to.
-                            let hoist_level = self.loop_stack[..active_loop_depth]
-                                .iter()
-                                .position(|loop_entry| {
-                                    self.loop_analysis.is_in_loop(self.cur_block, loop_entry.lp)
-                                        && self
-                                            .domtree
-                                            .block_dominates(value.in_block, loop_entry.hoist_block)
-                                })
-                                .unwrap_or(active_loop_depth);
-                            trace!(
-                                " -> arg: elab_value {:?} hoist level {:?}",
-                                value, hoist_level
-                            );
-                            hoist_level
-                        })
-                        .max()
-                        .unwrap_or(active_loop_depth.saturating_sub(1));
+                    let loop_hoist_level = if arg_values.is_empty() {
+                        active_loop_depth.saturating_sub(1)
+                    } else {
+                        Self::find_loop_hoist_level(
+                            self.domtree,
+                            self.loop_analysis,
+                            &self.loop_stack[..active_loop_depth],
+                            &self.loop_stack_index,
+                            arg_values,
+                        )
+                    };
                     trace!(
                         " -> loop hoist level: {:?}; cur loop depth: {:?}, loop_stack: {:?}",
                         loop_hoist_level, active_loop_depth, self.loop_stack,
