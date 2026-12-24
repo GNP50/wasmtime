@@ -39,6 +39,10 @@ workflows:
     '.github/workflows/triage.yml':
         - 'actions/github-script@v9.0.0'
         - 'actions/labeler@v7.0.0'
+    '.github/workflows/upstream-sync.yml':
+        - 'actions/cache@v6.1.0'
+        - 'actions/checkout@v7.0.1'
+        - 'actions/upload-artifact@v7.0.2'
 dependencies:
     'abrown/install-vtune-action@v3':
         ref: 'v3'
